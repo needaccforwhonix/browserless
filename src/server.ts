@@ -18,8 +18,11 @@ import {
   TooManyRequests,
   Unauthorized,
   WebSocketRoute,
+  WorkerLifecycle,
+  WorkerWithdrawn,
   contentTypes,
   convertPathToURL,
+  getTokenFromRequest,
   isMatch,
   moveTokenToHeader,
   queryParamsToObject,
@@ -44,6 +47,11 @@ export class HTTPServer extends EventEmitter {
   protected port: number;
   protected host?: string;
   protected logger = new BlessLogger('server');
+  protected lifecycle = new WorkerLifecycle();
+  protected acceptingStopped = false;
+  protected liveResponses = new Set<http.ServerResponse>();
+  protected httpSockets = new Set<net.Socket>();
+  #originalCloseIdleConnections?: http.Server['closeIdleConnections'];
 
   constructor(
     protected config: Config,
@@ -60,6 +68,20 @@ export class HTTPServer extends EventEmitter {
     this.logger.info(
       `Server instantiated with host "${this.host}" on port "${this.port}`,
     );
+  }
+
+  public setLifecycle(lifecycle: WorkerLifecycle) {
+    this.lifecycle = lifecycle;
+  }
+
+  /**
+   * Count a request from arrival (before hooks.before, auth and body
+   * reading) until it is fully handled. Arrivals do not block admission
+   * closure, but the shutdown idle barrier waits for them. Requests arriving
+   * after closure are counted too; the router refuses non-admitted ones.
+   */
+  protected trackRequest(req: Request, p: Promise<void>): Promise<void> {
+    return this.lifecycle.trackArrival(req, p);
   }
 
   protected handleErrorRequest(
@@ -93,6 +115,10 @@ export class HTTPServer extends EventEmitter {
       return writeResponse(res, 408, e.message, contentType);
     }
 
+    if (e instanceof WorkerWithdrawn) {
+      return writeResponse(res, 503, e.message, contentType);
+    }
+
     this.logger.error(`Error handling request: ${e}\n${e.stack}`);
 
     // Full details are logged above — don't echo internals (paths, stack
@@ -100,18 +126,36 @@ export class HTTPServer extends EventEmitter {
     return writeResponse(res, 500, 'Internal Server Error');
   }
 
-  protected onHTTPUnauthorized(_req: Request, res: Response) {
+  /**
+   * A header the client already sent wins over `?token=`, which then goes
+   * unused. That usually means a proxy sets its own header, so log it.
+   */
+  protected logIgnoredQueryToken(req: Request) {
+    if (
+      req.queryToken === undefined ||
+      getTokenFromRequest(req) === req.queryToken
+    ) {
+      return;
+    }
+    this.logger.debug(
+      `The ?token= query parameter was ignored because the request already had a "${this.config.getTokenHeader()}" header, which takes precedence. If a proxy in front of browserless sets that header, stop it from forwarding the header, send the token in it, or set TOKEN_HEADER to a header clients don't otherwise send.`,
+    );
+  }
+
+  protected onHTTPUnauthorized(req: Request, res: Response) {
     this.logger.error(
       `HTTP request is not properly authorized, responding with 401`,
     );
+    this.logIgnoredQueryToken(req);
     this.metrics.addUnauthorized();
     return writeResponse(res, 401, 'Bad or missing authentication.');
   }
 
-  protected onWebsocketUnauthorized(_req: Request, socket: stream.Duplex) {
+  protected onWebsocketUnauthorized(req: Request, socket: stream.Duplex) {
     this.logger.error(
       `Websocket request is not properly authorized, responding with 401`,
     );
+    this.logIgnoredQueryToken(req);
     this.metrics.addUnauthorized();
     return writeResponse(socket, 401, 'Bad or missing authentication.');
   }
@@ -119,6 +163,10 @@ export class HTTPServer extends EventEmitter {
   public async start(): Promise<void> {
     this.logger.info(`HTTP Server is starting`);
 
+    this.server.on('connection', (socket) => {
+      this.httpSockets.add(socket);
+      socket.once('close', () => this.httpSockets.delete(socket));
+    });
     this.server.on('request', this.handleRequest.bind(this));
     this.server.on('upgrade', this.handleUpgrade.bind(this));
 
@@ -147,6 +195,7 @@ export class HTTPServer extends EventEmitter {
     socket: stream.Duplex,
     head: Buffer,
   ) {
+    this.httpSockets.delete(socket as net.Socket);
     if (request.headers.upgrade?.toLowerCase() === 'websocket') {
       return this.handleWebSocket(request, socket, head);
     }
@@ -179,19 +228,44 @@ export class HTTPServer extends EventEmitter {
     res: http.ServerResponse,
   ) {
     const req = request as Request;
+    if (this.acceptingStopped) {
+      res.shouldKeepAlive = false;
+    }
+    this.liveResponses.add(res);
+    const responseFinished = new Promise<void>((resolve) => {
+      res.once('close', () => {
+        this.liveResponses.delete(res);
+        resolve();
+      });
+      res.once('finish', () => {
+        this.liveResponses.delete(res);
+        resolve();
+        if (this.acceptingStopped) {
+          setImmediate(() => this.server?.closeIdleConnections());
+        }
+      });
+    });
     // Any throw out of this method is an unhandled rejection on the
     // 'request' listener, which kills the whole process — catch and map
     // to an error response instead.
-    try {
-      await this.handleRequestUnsafe(req, res);
-    } catch (e: unknown) {
-      this.handleErrorRequest(e as Error, res, req);
-    }
+    return this.trackRequest(
+      req,
+      (async () => {
+        try {
+          await this.handleRequestUnsafe(req, res);
+        } catch (e: unknown) {
+          this.handleErrorRequest(e as Error, res, req);
+        } finally {
+          // Handler completion does not imply buffered response bytes flushed.
+          await responseFinished;
+        }
+      })(),
+    );
   }
 
   protected async handleRequestUnsafe(req: Request, res: http.ServerResponse) {
     const request = req as http.IncomingMessage;
-    request.url = moveTokenToHeader(request);
+    request.url = moveTokenToHeader(request, this.config.getTokenHeader());
     this.logger.trace(
       `Handling inbound HTTP request on "${request.method}: ${request.url || ''}"`,
     );
@@ -261,15 +335,9 @@ export class HTTPServer extends EventEmitter {
       return;
     }
 
-    // Under STRICT_TOKEN_USE every route is sent to Token, which owns the
-    // per-route exemptions (static files).
-    if (route.auth || this.config.getStrictTokenUse()) {
-      this.logger.trace(`Authorizing HTTP request to "${request.url || ''}"`);
-      const isPermitted = await this.token.isAuthorized(req, route);
-
-      if (!isPermitted) {
-        return this.onHTTPUnauthorized(req, res);
-      }
+    const authorization = await this.authorizeRoute(req, route);
+    if (!authorization) {
+      return this.onHTTPUnauthorized(req, res);
     }
 
     let body;
@@ -383,6 +451,10 @@ export class HTTPServer extends EventEmitter {
       }
     }
 
+    if (typeof authorization === 'function' && !(await authorization())) {
+      return this.onHTTPUnauthorized(req, res);
+    }
+
     return (route as HTTPRoute)
       .handler(req, res, new this.Logger(route.name, req))
       .then(() => {
@@ -407,11 +479,16 @@ export class HTTPServer extends EventEmitter {
 
     // Same rationale as handleRequest: a throw here is an unhandled
     // rejection on the 'upgrade' listener and crashes the process.
-    try {
-      await this.handleWebSocketUnsafe(req, socket, head);
-    } catch (e: unknown) {
-      this.handleErrorRequest(e as Error, socket, req);
-    }
+    return this.trackRequest(
+      req,
+      (async () => {
+        try {
+          await this.handleWebSocketUnsafe(req, socket, head);
+        } catch (e: unknown) {
+          this.handleErrorRequest(e as Error, socket, req);
+        }
+      })(),
+    );
   }
 
   protected async handleWebSocketUnsafe(
@@ -420,7 +497,7 @@ export class HTTPServer extends EventEmitter {
     head: Buffer,
   ) {
     const request = req as http.IncomingMessage;
-    request.url = moveTokenToHeader(request);
+    request.url = moveTokenToHeader(request, this.config.getTokenHeader());
 
     this.logger.trace(
       `Handling inbound WebSocket request on "${request.url || ''}"`,
@@ -444,16 +521,9 @@ export class HTTPServer extends EventEmitter {
         return;
       }
 
-      // See the HTTP gate above: Token owns the strict-mode exemptions.
-      if (route.auth || this.config.getStrictTokenUse()) {
-        this.logger.trace(
-          `Authorizing WebSocket request to "${req.parsed.href}"`,
-        );
-        const isPermitted = await this.token.isAuthorized(req, route);
-
-        if (!isPermitted) {
-          return this.onWebsocketUnauthorized(req, socket);
-        }
+      const authorization = await this.authorizeRoute(req, route);
+      if (!authorization) {
+        return this.onWebsocketUnauthorized(req, socket);
       }
 
       if (route.querySchema) {
@@ -500,6 +570,10 @@ export class HTTPServer extends EventEmitter {
         }
       }
 
+      if (typeof authorization === 'function' && !(await authorization())) {
+        return this.onWebsocketUnauthorized(req, socket);
+      }
+
       return (route as WebSocketRoute)
         .handler(req, socket, head, new this.Logger(route.name, req))
         .then(() => {
@@ -514,8 +588,86 @@ export class HTTPServer extends EventEmitter {
     return writeResponse(socket, 404, 'Not Found');
   }
 
+  protected async authorizeRoute(
+    req: Request,
+    route: Parameters<Token['isAuthorized']>[1],
+  ): Promise<boolean | (() => Promise<boolean>)> {
+    const authorize = async () => {
+      if (await this.token.isAuthorized(req, route)) return true;
+      this.logger.trace('Route authorization denied', route.name);
+      return false;
+    };
+    // Under STRICT_TOKEN_USE every route goes to Token, which owns the
+    // per-route exemptions (static files). A service's own requiresAuth
+    // decides which other routes need authorization.
+    const requiresAuth =
+      typeof this.token?.requiresAuth === 'function'
+        ? this.token.requiresAuth(route)
+        : !!route.auth;
+    if (!requiresAuth && !this.config.getStrictTokenUse()) return true;
+    // Token services without the policy methods keep the 2.62 flow and handle
+    // function policies themselves. Check methods, not instanceof: a Token
+    // subclass from another package copy must still evaluate its policies on
+    // validated input.
+    const defersPolicies = (['usesAuthPolicy', 'isTokenValid'] as const).every(
+      (method) => typeof this.token?.[method] === 'function',
+    );
+    if (!defersPolicies || !this.token.usesAuthPolicy(route)) {
+      return authorize();
+    }
+
+    if (route.strictAuthPolicy && !(await this.token.isTokenValid(req))) {
+      this.logger.trace(
+        'Route authorization denied in credentials pass',
+        route.name,
+      );
+      return false;
+    }
+    // Policies see validated input, so the caller authorizes after validation.
+    // Strict policy denials throw Forbidden; false results return 401.
+    return authorize;
+  }
+
+  /**
+   * Terminal-stop step: stop accepting connections and close idle keep-alive
+   * ones, without waiting for open connections to end (an in-band caller's
+   * own connection would never end first). Connections still serving a
+   * request are closed once their response finishes. Requests and upgraded
+   * sockets already in progress stay counted by the lifecycle. The forced
+   * `shutdown()` is unchanged.
+   */
+  public async stopAccepting(): Promise<void> {
+    this.acceptingStopped = true;
+    if (!this.server) return;
+    // Node's close() also invokes closeIdleConnections(), whose `finished`
+    // check can destroy an ended response before its buffered bytes flush.
+    // Retain sockets until their responses emit finish/close, and leave
+    // upgraded sockets to their normal browser/request ownership.
+    this.#originalCloseIdleConnections ??= this.server.closeIdleConnections;
+    this.server.closeIdleConnections = () => {
+      const busy = new Set([...this.liveResponses].map((res) => res.socket));
+      for (const socket of this.httpSockets) {
+        if (!busy.has(socket)) socket.destroy();
+      }
+    };
+    // Responses not yet started must not advertise keep-alive.
+    for (const res of this.liveResponses) {
+      if (!res.headersSent) res.shouldKeepAlive = false;
+    }
+    if (this.server?.listening) {
+      this.server.close();
+    }
+    this.server?.closeIdleConnections();
+  }
+
   public async shutdown(): Promise<void> {
+    if (!this.server) return;
     this.logger.info(`HTTP Server is shutting down`);
+    // Forced cleanup must not inherit graceful response-flush protection.
+    if (this.#originalCloseIdleConnections) {
+      this.server.closeIdleConnections = this.#originalCloseIdleConnections;
+      this.#originalCloseIdleConnections = undefined;
+    }
     await new Promise((r) => this.server?.close(r));
 
     if (this.server) {

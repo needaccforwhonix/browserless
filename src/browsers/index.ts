@@ -19,11 +19,14 @@ import {
   FileSystem,
   FirefoxPlaywright,
   Hooks,
+  LaunchPermit,
   Logger,
   NotFound,
   Request,
+  Route,
   ServerError,
   WebKitPlaywright,
+  WorkerLifecycle,
   availableBrowsers,
   convertIfBase64,
   exists,
@@ -36,7 +39,9 @@ import {
   parseStringParam,
   pwVersionRegex,
 } from '@browserless.io/browserless';
+import si, { Systeminformation } from 'systeminformation';
 import { Page } from 'puppeteer-core';
+import { cpus } from 'os';
 import { deleteAsync } from 'del';
 import micromatch from 'micromatch';
 import path from 'path';
@@ -46,9 +51,25 @@ import path from 'path';
 // EBUSY/ENOTEMPTY window.
 const REMOVE_RETRY_BACKOFF_MS = [200, 400, 800];
 
+// One `si.processes()` call shared across every session in a request,
+// not one expensive OS-wide enumeration per concurrent session.
+interface ProcessTree {
+  byPid: Map<number, Systeminformation.ProcessesProcessData>;
+  childrenByParentPid: Map<number, number[]>;
+  // Pids with no prior sample - systeminformation reports their lifetime
+  // average CPU share (near 0 on a long-uptime host) rather than recent
+  // usage, so their cpu reading is unreliable until the next sample.
+  coldPids: Set<number>;
+}
+
+// Only Linux's proc.cpu is normalized across all cores via real
+// wall-clock/proc-stat deltas; macOS and Windows already read per-process.
+const PLATFORMS_WITH_ALL_CORE_NORMALIZED_CPU = new Set(['linux']);
+
 export class BrowserManager {
   protected reconnectionPatterns = ['/devtools/browser', '/function/connect'];
   protected browsers: Map<BrowserInstance, BrowserlessSession> = new Map();
+  protected requestBrowsers = new WeakMap<Request, BrowserInstance>();
   protected timers: Map<string, NodeJS.Timeout> = new Map();
   // /json/version and /json/protocol are invariant for the life of the
   // installed binary — cache them so we don't boot a whole Chromium per
@@ -58,6 +79,22 @@ export class BrowserManager {
     CDPJSONPayload,
     'webSocketDebuggerUrl'
   > | null = null;
+  // getProcessTree() forks `ps` plus a per-process `/proc` read on every
+  // call spaced over systeminformation's own 500ms cache window - too
+  // short for a /sessions endpoint that may be polled every 1-2s. Cache
+  // our own result for a couple of seconds on top of that.
+  protected processTreeCache: {
+    expiresAt: number;
+    tree: ProcessTree | null;
+  } | null = null;
+  protected readonly processTreeCacheMs = 2000;
+  protected readonly processTreeIdleStopMs = 30_000;
+  protected lastProcessTreePollAt = 0;
+  protected processTreeRefreshTimer: NodeJS.Timeout | null = null;
+  protected processTreeRefreshPromise: Promise<ProcessTree | null> | null =
+    null;
+  protected seenPids: Set<number> = new Set();
+  protected lastProcessTreeRefreshAt = 0;
   protected log = new Logger('browser-manager');
   protected chromeBrowsers = [ChromiumCDP, ChromeCDP, EdgeCDP];
   protected playwrightBrowserNames = [
@@ -73,6 +110,7 @@ export class BrowserManager {
   // permanently leak disk.
   protected orphanedDataDirs: Set<string> = new Set();
   protected orphanedDataDirSweeper: NodeJS.Timeout;
+  protected lifecycle = new WorkerLifecycle();
 
   constructor(
     protected config: Config,
@@ -85,12 +123,205 @@ export class BrowserManager {
     );
     // Don't hold the process open for the sweeper
     this.orphanedDataDirSweeper.unref?.();
+    this.setLifecycle(this.lifecycle);
+  }
+
+  public setLifecycle(lifecycle: WorkerLifecycle) {
+    this.lifecycle = lifecycle;
+    lifecycle.registerSource('sdk-browsers', () => this.browsers.size);
+    lifecycle.registerSource(
+      'sdk-orphaned-dirs',
+      () => this.orphanedDataDirs.size,
+    );
+  }
+
+  /**
+   * Whether a request targets an already-running browser rather than asking
+   * for a new one. Queue scheduling only (queued work kept on withdrawal): it
+   * grants nothing, and the request is still resolved against live browsers
+   * when it runs. A BLESS page id launches a fresh browser, so it is not an
+   * existing-browser request.
+   *
+   * The router passes the matched route. A route that declares
+   * `targetsExistingBrowser` is classified by that declaration, true or false;
+   * otherwise, or without a route, the request path is classified. Overrides
+   * that ignore `route`, or call super with the request alone, keep the
+   * path-only classification.
+   */
+  public isExistingBrowserRequest(req: Request, route?: Route): boolean {
+    if (route?.targetsExistingBrowser) {
+      return route.targetsExistingBrowser(req);
+    }
+    const pathname = req.parsed?.pathname ?? '';
+    if (this.reconnectionPatterns.some((p) => pathname.includes(p))) {
+      return true;
+    }
+    if (pathname.includes('/devtools/page')) {
+      return !getFinalPathSegment(pathname)?.includes(BLESS_PAGE_IDENTIFIER);
+    }
+    return false;
   }
 
   protected browserIsChrome(b: BrowserInstance) {
     return this.chromeBrowsers.some(
       (chromeBrowser) => b instanceof chromeBrowser,
     );
+  }
+
+  // Coalesces concurrent callers (the refresh timer and an in-flight
+  // /sessions request can land at the same time) onto one `si.processes()`
+  // call, so a slower, earlier call can't overwrite a newer cached result.
+  protected async refreshProcessTree(): Promise<ProcessTree | null> {
+    if (this.processTreeRefreshPromise) {
+      return this.processTreeRefreshPromise;
+    }
+    const refresh = this.refreshProcessTreeOnce();
+    this.processTreeRefreshPromise = refresh;
+    try {
+      return await refresh;
+    } finally {
+      if (this.processTreeRefreshPromise === refresh) {
+        this.processTreeRefreshPromise = null;
+      }
+    }
+  }
+
+  // A gap since our last real sample dilutes a recent burst into a
+  // misleadingly low average - treat every pid as cold, not just new ones.
+  protected computeColdPids(pids: Iterable<number>): Set<number> {
+    const gapTooLong =
+      this.lastProcessTreeRefreshAt > 0 &&
+      Date.now() - this.lastProcessTreeRefreshAt > this.processTreeCacheMs * 2;
+    const coldPids = new Set<number>();
+    for (const pid of pids) {
+      if (gapTooLong || !this.seenPids.has(pid)) {
+        coldPids.add(pid);
+      }
+    }
+    return coldPids;
+  }
+
+  // Never throws: a failure here shouldn't break /sessions, just leave
+  // every session's cpu/memoryBytes as null for this one request.
+  protected async refreshProcessTreeOnce(): Promise<ProcessTree | null> {
+    try {
+      const { list } = await si.processes();
+      const byPid = new Map(list.map((p) => [p.pid, p]));
+      const childrenByParentPid = new Map<number, number[]>();
+      const coldPids = this.computeColdPids(byPid.keys());
+
+      for (const p of list) {
+        const siblings = childrenByParentPid.get(p.parentPid) ?? [];
+        siblings.push(p.pid);
+        childrenByParentPid.set(p.parentPid, siblings);
+      }
+      this.seenPids = new Set(byPid.keys());
+      this.lastProcessTreeRefreshAt = Date.now();
+
+      const tree = { byPid, childrenByParentPid, coldPids };
+      this.processTreeCache = {
+        expiresAt: Date.now() + this.processTreeCacheMs,
+        tree,
+      };
+      return tree;
+    } catch (err) {
+      this.log.warn(`Error reading process list for session stats: ${err}`);
+      this.processTreeCache = {
+        expiresAt: Date.now() + this.processTreeCacheMs,
+        tree: null,
+      };
+      return null;
+    }
+  }
+
+  protected async getProcessTree(): Promise<ProcessTree | null> {
+    if (this.processTreeCache && this.processTreeCache.expiresAt > Date.now()) {
+      return this.processTreeCache.tree;
+    }
+    return this.refreshProcessTree();
+  }
+
+  // Demand-driven: runs only while /sessions is polled, not for the life
+  // of every session, and self-stops after an idle gap.
+  protected startProcessTreeRefresh(): void {
+    this.lastProcessTreePollAt = Date.now();
+    if (this.processTreeRefreshTimer) {
+      return;
+    }
+    this.processTreeRefreshTimer = setInterval(
+      () => this.processTreeRefreshTick(),
+      this.processTreeCacheMs,
+    );
+    this.processTreeRefreshTimer.unref?.();
+  }
+
+  protected processTreeRefreshTick(): void {
+    if (Date.now() - this.lastProcessTreePollAt >= this.processTreeIdleStopMs) {
+      this.stopProcessTreeRefresh();
+      return;
+    }
+    this.refreshProcessTree();
+  }
+
+  protected stopProcessTreeRefresh(): void {
+    if (this.processTreeRefreshTimer) {
+      clearInterval(this.processTreeRefreshTimer);
+      this.processTreeRefreshTimer = null;
+    }
+  }
+
+  // Sums the root PID and every descendant (renderer/GPU/utility, ...), so
+  // a session's true footprint isn't understated to just its main process.
+  protected sumProcessTree(
+    pid: number,
+    tree: ProcessTree,
+    numCores: number = cpus().length,
+  ): { cpu: number | null; memoryBytes: number } | null {
+    if (!tree.byPid.has(pid)) {
+      return null;
+    }
+
+    let cpu = 0;
+    let memoryBytes = 0;
+    let hasColdPid = false;
+    const stack = [pid];
+    const seen = new Set<number>();
+
+    while (stack.length) {
+      const current = stack.pop() as number;
+      if (seen.has(current)) {
+        continue;
+      }
+      seen.add(current);
+
+      const proc = tree.byPid.get(current);
+      if (proc) {
+        cpu += proc.cpu;
+        memoryBytes += proc.memRss * 1024; // memRss is KB; normalize to bytes.
+        hasColdPid = hasColdPid || tree.coldPids.has(current);
+      }
+
+      for (const child of tree.childrenByParentPid.get(current) ?? []) {
+        if (!seen.has(child)) {
+          stack.push(child);
+        }
+      }
+    }
+
+    // A pid with no prior sample reads its lifetime-average CPU share, not
+    // its recent usage - report unavailable rather than a misleading number.
+    if (hasColdPid) {
+      return { cpu: null, memoryBytes };
+    }
+
+    // See PLATFORMS_WITH_ALL_CORE_NORMALIZED_CPU for why only Linux scales.
+    const scaledCpu = PLATFORMS_WITH_ALL_CORE_NORMALIZED_CPU.has(
+      process.platform,
+    )
+      ? cpu * numCores
+      : cpu;
+
+    return { cpu: scaledCpu, memoryBytes };
   }
 
   protected async sweepOrphanedDataDirs(): Promise<void> {
@@ -183,25 +414,28 @@ export class BrowserManager {
     if (this.protocolJSONCache) {
       return this.protocolJSONCache;
     }
-    const Browser = (await availableBrowsers).find((InstalledBrowser) =>
-      this.chromeBrowsers.some(
-        (ChromeBrowser) => InstalledBrowser === ChromeBrowser,
-      ),
-    );
-    if (!Browser) {
-      throw new Error(`No Chrome or Chromium browsers are installed!`);
-    }
-    const browser = new Browser({
-      blockAds: false,
-      config: this.config,
-      logger,
-      userDataDir: null,
-    });
+    // A cache miss boots a browser, so it needs a launch right like any other.
+    const right = this.lifecycle.acquireLaunch('sdk-metadata');
+    let browser: BrowserInstance | undefined;
 
     // The finally guarantees the throwaway browser dies even when the
     // fetch or JSON parse throws — otherwise every failed request here
     // leaked a Chrome process.
     try {
+      const Browser = (await availableBrowsers).find((InstalledBrowser) =>
+        this.chromeBrowsers.some(
+          (ChromeBrowser) => InstalledBrowser === ChromeBrowser,
+        ),
+      );
+      if (!Browser) {
+        throw new Error(`No Chrome or Chromium browsers are installed!`);
+      }
+      browser = new Browser({
+        blockAds: false,
+        config: this.config,
+        logger,
+        userDataDir: null,
+      });
       await browser.launch({ options: {} });
       const wsEndpoint = browser.wsEndpoint();
 
@@ -222,8 +456,24 @@ export class BrowserManager {
       this.protocolJSONCache = protocolJSON;
       return protocolJSON;
     } finally {
-      browser.close().catch(noop);
+      this.closeMetadataBrowser(browser, right);
     }
+  }
+
+  /**
+   * Close a metadata probe browser without delaying the response; its launch
+   * right stays counted until the close settles, and a failed close is
+   * recorded.
+   */
+  protected closeMetadataBrowser(
+    browser: BrowserInstance | undefined,
+    right: LaunchPermit,
+  ) {
+    if (!browser) return right.settle();
+    browser.close().then(
+      () => right.settle(),
+      (err) => right.settle(err ?? new Error('metadata browser close failed')),
+    );
   }
 
   /**
@@ -242,27 +492,29 @@ export class BrowserManager {
     }
 
     this.log.debug(`Launching Chromium to generate /json/version results`);
-    const Browser = (await availableBrowsers).find((InstalledBrowser) =>
-      this.chromeBrowsers.some(
-        (ChromeBrowser) => InstalledBrowser === ChromeBrowser,
-      ),
-    );
-
-    if (!Browser) {
-      throw new ServerError(`No Chrome or Chromium browsers are installed!`);
-    }
-    const browser = new Browser({
-      blockAds: false,
-      config: this.config,
-      logger,
-      userDataDir: null,
-    });
+    const right = this.lifecycle.acquireLaunch('sdk-metadata');
+    let browser: BrowserInstance | undefined;
 
     // The finally guarantees the throwaway browser dies even when the
     // fetch or JSON parse throws — otherwise every failed request here
     // leaked a Chrome process.
     let meta;
     try {
+      const Browser = (await availableBrowsers).find((InstalledBrowser) =>
+        this.chromeBrowsers.some(
+          (ChromeBrowser) => InstalledBrowser === ChromeBrowser,
+        ),
+      );
+
+      if (!Browser) {
+        throw new ServerError(`No Chrome or Chromium browsers are installed!`);
+      }
+      browser = new Browser({
+        blockAds: false,
+        config: this.config,
+        logger,
+        userDataDir: null,
+      });
       await browser.launch({ options: {} });
       const wsEndpoint = browser.wsEndpoint();
 
@@ -275,7 +527,7 @@ export class BrowserManager {
         `http://127.0.0.1:${port}/json/version`,
       );
     } finally {
-      browser.close().catch(noop);
+      this.closeMetadataBrowser(browser, right);
     }
 
     if (!meta) {
@@ -367,20 +619,30 @@ export class BrowserManager {
   protected async generateSessionJson(
     browser: BrowserInstance,
     session: BrowserlessSession,
+    processTree: ProcessTree | null,
+    numCores: number = cpus().length,
   ) {
     const serverHTTPAddress = this.config.getExternalAddress();
     const serverWSAddress = this.config.getExternalWebSocketAddress();
+
+    const pid = browser.process()?.pid;
+    const stats =
+      pid && processTree
+        ? this.sumProcessTree(pid, processTree, numCores)
+        : null;
 
     const sessions = [
       {
         ...session,
         browser: browser.constructor.name,
         browserId: session.id,
+        cpu: stats?.cpu ?? null,
         initialConnectURL: new URL(session.initialConnectURL, serverHTTPAddress)
           .href,
         killURL: session.id
           ? makeExternalURL(serverHTTPAddress, '/kill/', session.id)
           : null,
+        memoryBytes: stats?.memoryBytes ?? null,
         running: browser.isRunning(),
         timeAliveMs: Date.now() - session.startedOn,
         type: 'browser',
@@ -421,7 +683,11 @@ export class BrowserManager {
             ...sessions[0],
             ...page,
             browserWSEndpoint,
+            // Only the browser-level process tree is tracked — drop the
+            // spread-inherited numbers so pages don't look like separate readings.
+            cpu: undefined,
             devtoolsFrontendUrl,
+            memoryBytes: undefined,
             webSocketDebuggerUrl,
           } as unknown as (typeof sessions)[number]);
         }
@@ -482,29 +748,45 @@ export class BrowserManager {
       // checks for the duration of browser.close() (hundreds of ms).
       this.browsers.delete(browser);
 
-      // Serialise browser shutdown then data-dir removal: chromium
-      // releases its file handles when `browser.close()` resolves, so
-      // running `removeUserDataDir` in parallel produced silent EBUSY
-      // failures and orphaned profile directories. The `finally` block
-      // guarantees data-dir cleanup runs even if `browser.close()`
-      // rejects (process already gone, IPC error, etc.).
-      try {
-        await browser.close();
-      } catch (err) {
-        this.log.warn(
-          `browser.close() rejected for session "${session.id}": ${err}; proceeding with data-dir cleanup`,
-        );
-      } finally {
-        if (session.isTempDataDir) {
-          this.log.debug(`Deleting "${session.userDataDir}" user-data-dir`);
-          await this.removeUserDataDir(session.userDataDir);
-        }
-        // Unconditional: the scratch dir is browserless-owned even when the
-        // caller brought their own data dir. Ordered after browser.close() for
-        // the same reason as the data dir — Chrome releases its handles first.
-        await this.removeScratchDir(session.scratchDir);
-      }
+      // Counted from eviction (same tick) until teardown settles; a rejected
+      // browser.close() is recorded as a failure but close() still resolves.
+      const teardown = this.lifecycle.track(
+        'sdk-close',
+        this.teardownBrowser(browser, session),
+      );
+      await teardown.catch(noop);
     }
+  }
+
+  protected async teardownBrowser(
+    browser: BrowserInstance,
+    session: BrowserlessSession,
+  ): Promise<void> {
+    let closeError: unknown;
+    // Serialise browser shutdown then data-dir removal: chromium
+    // releases its file handles when `browser.close()` resolves, so
+    // running `removeUserDataDir` in parallel produced silent EBUSY
+    // failures and orphaned profile directories. The `finally` block
+    // guarantees data-dir cleanup runs even if `browser.close()`
+    // rejects (process already gone, IPC error, etc.).
+    try {
+      await browser.close();
+    } catch (err) {
+      closeError = err ?? new Error('browser.close() rejected');
+      this.log.warn(
+        `browser.close() rejected for session "${session.id}": ${err}; proceeding with data-dir cleanup`,
+      );
+    } finally {
+      if (session.isTempDataDir) {
+        this.log.debug(`Deleting "${session.userDataDir}" user-data-dir`);
+        await this.removeUserDataDir(session.userDataDir);
+      }
+      // Unconditional: the scratch dir is browserless-owned even when the
+      // caller brought their own data dir. Ordered after browser.close() for
+      // the same reason as the data dir — Chrome releases its handles first.
+      await this.removeScratchDir(session.scratchDir);
+    }
+    if (closeError !== undefined) throw closeError;
   }
 
   public async killSessions(target: string): Promise<void> {
@@ -535,18 +817,27 @@ export class BrowserManager {
     trackingId?: string,
   ): Promise<BrowserlessSessionJSON[]> {
     const sessions = Array.from(this.browsers);
+    // Skip the process-list read entirely when there's nothing to report -
+    // no point forking `ps` for an empty /sessions response.
+    let processTree: ProcessTree | null = null;
+    if (sessions.length > 0) {
+      this.startProcessTreeRefresh();
+      processTree = await this.getProcessTree();
+    }
 
     // Query browsers concurrently and tolerate individual failures — one
     // wedged or mid-shutdown browser shouldn't stall or 500 /sessions.
     let formattedSessions: BrowserlessSessionJSON[] = (
       await Promise.all(
         sessions.map(([browser, session]) =>
-          this.generateSessionJson(browser, session).catch((err) => {
-            this.log.warn(
-              `Error generating session JSON for "${session.id}": ${err}`,
-            );
-            return [];
-          }),
+          this.generateSessionJson(browser, session, processTree).catch(
+            (err) => {
+              this.log.warn(
+                `Error generating session JSON for "${session.id}": ${err}`,
+              );
+              return [];
+            },
+          ),
         ),
       )
     ).flat();
@@ -560,13 +851,23 @@ export class BrowserManager {
     return formattedSessions;
   }
 
+  public isBrowserOwner(req: Request, browser: BrowserInstance): boolean {
+    return this.requestBrowsers.get(req) === browser;
+  }
+
+  public async forceClose(browser: BrowserInstance): Promise<void> {
+    const session = this.browsers.get(browser);
+    if (!session) return;
+    return this.close(browser, session, true);
+  }
+
   public async complete(browser: BrowserInstance): Promise<void> {
     const session = this.browsers.get(browser);
     if (!session) {
       this.log.debug(
         `Couldn't locate session for browser, proceeding with close`,
       );
-      return browser.close();
+      return this.lifecycle.track('sdk-close', browser.close());
     }
 
     const { id, resolver } = session;
@@ -586,6 +887,7 @@ export class BrowserManager {
     req: Request,
     router: BrowserHTTPRoute | BrowserWebsocketRoute,
     logger: Logger,
+    launchRight?: LaunchPermit,
   ): Promise<BrowserInstance> {
     const { browser: Browser } = router;
     const blockAds = parseBooleanParam(
@@ -626,12 +928,12 @@ export class BrowserManager {
     const decodedLaunchOptions = convertIfBase64(
       req.parsed.searchParams.get('launch') || '{}',
     );
-    let parsedLaunchOptions: BrowserServerOptions | CDPLaunchOptions;
 
     // Handle browser re-connects here
     if (
       this.reconnectionPatterns.some((p) => req.parsed.pathname.includes(p))
     ) {
+      this.lifecycle.assertAttachAllowed();
       const sessions = Array.from(this.browsers);
       const id = getFinalPathSegment(req.parsed.pathname);
       if (!id) {
@@ -657,6 +959,7 @@ export class BrowserManager {
     if (req.parsed.pathname.includes('/devtools/page')) {
       const id = getFinalPathSegment(req.parsed.pathname);
       if (!id?.includes(BLESS_PAGE_IDENTIFIER)) {
+        this.lifecycle.assertAttachAllowed();
         const browsers = Array.from(this.browsers).map(([browser]) => browser);
         const allPages = await Promise.all(
           browsers
@@ -685,6 +988,45 @@ export class BrowserManager {
       }
     }
 
+    // Everything below launches a new browser. Take the right synchronously,
+    // before any await; it is settled once the browser is in `this.browsers`
+    // or failure cleanup finished.
+    const right = this.lifecycle.acquireLaunch('sdk-launch', {
+      req,
+      adopt: launchRight,
+    });
+    const cleanup: { error?: unknown } = {};
+    try {
+      return await this.launchForRequest(
+        req,
+        router,
+        logger,
+        { Browser, blockAds, decodedLaunchOptions, trackingId },
+        cleanup,
+      );
+    } finally {
+      right.settle(cleanup.error);
+    }
+  }
+
+  protected async launchForRequest(
+    req: Request,
+    router: BrowserHTTPRoute | BrowserWebsocketRoute,
+    logger: Logger,
+    {
+      Browser,
+      blockAds,
+      decodedLaunchOptions,
+      trackingId,
+    }: {
+      Browser: BrowserHTTPRoute['browser'];
+      blockAds: boolean;
+      decodedLaunchOptions: string;
+      trackingId: string | undefined;
+    },
+    cleanup: { error?: unknown },
+  ): Promise<BrowserInstance> {
+    let parsedLaunchOptions: BrowserServerOptions | CDPLaunchOptions;
     try {
       parsedLaunchOptions = JSON.parse(decodedLaunchOptions);
     } catch (err) {
@@ -819,13 +1161,12 @@ export class BrowserManager {
       // Tear down both explicitly before rethrowing. Manual data-dirs
       // (caller-supplied via --user-data-dir or launchOptions.userDataDir)
       // are the caller's lifecycle to manage and stay put.
-      await browser
-        .close()
-        .catch((closeErr) =>
-          this.log.debug(
-            `browser.close() during launch-failure cleanup also failed: ${closeErr}`,
-          ),
+      await browser.close().catch((closeErr) => {
+        cleanup.error = closeErr ?? new Error('launch cleanup close failed');
+        this.log.debug(
+          `browser.close() during launch-failure cleanup also failed: ${closeErr}`,
         );
+      });
       if (!manualUserDataDir && userDataDir) {
         await this.removeUserDataDir(userDataDir);
       }
@@ -859,10 +1200,20 @@ export class BrowserManager {
     });
 
     this.browsers.set(browser, session);
+    this.requestBrowsers.set(req, browser);
 
+    // EventEmitter does not await listeners; retain failures in the lifecycle
+    // without letting a page-level rejection escape to the process.
     browser.on('newPage', async (page: Page) => {
-      await this.onNewPage(req, page);
-      (router.onNewPage || noop)(req.parsed || '', page);
+      await this.lifecycle
+        .track(
+          'page-hook',
+          (async () => {
+            await this.onNewPage(req, page);
+            await (router.onNewPage || noop)(req.parsed || '', page);
+          })(),
+        )
+        .catch((err) => logger.error(`Error running page hook: ${err}`));
     });
 
     // A still-present session here means nobody called close() — the
@@ -904,6 +1255,7 @@ export class BrowserManager {
     );
     this.timers.forEach((t) => clearTimeout(t));
     clearInterval(this.orphanedDataDirSweeper);
+    this.stopProcessTreeRefresh();
     // Last-chance reclaim of dirs whose deletion failed during sessions
     await this.sweepOrphanedDataDirs();
     this.browsers = new Map();

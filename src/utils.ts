@@ -45,15 +45,19 @@ const isHTTP = (
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 const getAuthHeaderToken = (header: string) => {
-  if (header.startsWith('Basic')) {
-    const username = header.split(/\s+/).pop() || '';
-    const token = Buffer.from(username, 'base64').toString().replace(':', '');
+  // The auth scheme is case-insensitive (RFC 9110, section 11.1), and the
+  // credentials follow it after one or more spaces or tabs.
+  const [scheme = '', credentials = ''] = header.trim().split(/\s+/);
+
+  if (scheme.toLowerCase() === 'basic') {
+    const token = Buffer.from(credentials, 'base64')
+      .toString()
+      .replace(':', '');
     return token;
   }
 
-  if (header.startsWith('Bearer')) {
-    const [, token] = header.split(' ');
-    return token;
+  if (scheme.toLowerCase() === 'bearer') {
+    return credentials;
   }
 
   return null;
@@ -332,6 +336,12 @@ export const fetchJson = (
   });
 
 export const getTokenFromRequest = (req: Request) => {
+  if (req.tokenHeader) {
+    // TOKEN_HEADER: only that header is read, and it carries the raw token.
+    // A ?token= a hook puts back on the URL doesn't override it.
+    const header = req.headers[req.tokenHeader];
+    return typeof header === 'string' && header ? header : null;
+  }
   const authHeader = req.headers.authorization;
   const tokenParam = req.parsed.searchParams.get('token');
   return tokenParam ?? getAuthHeaderToken(authHeader || '');
@@ -843,6 +853,10 @@ export const makeExternalURL = (
 };
 
 export class BadRequest extends Error {
+  get extensions() {
+    return { code: 'BAD_REQUEST' };
+  }
+
   constructor(message: string) {
     super(message);
     this.name = 'BadRequest';

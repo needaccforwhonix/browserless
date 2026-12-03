@@ -77,6 +77,8 @@ Aside form scaffolding the project, Browserless also looks for the following:
 - `token.ts` Loads the default export as a token override.
 - `webhooks.ts` Loads the default export as a WebHook override.
 
+Module auto-discovery also supports filenames ending in these module names, such as `custom-hooks.ts` and `custom-limiter.ts`. Filenames ending in `webhooks.ts` are only discovered as WebHooks, not Hooks. Explicit source paths in your project's `package.json` take precedence over auto-discovery, for example `"browserless": { "hooks": "src/custom-handler.ts" }`.
+
 When enhancing overrides it's highly recommended to extend the existing implementation versus re-implementing the entire module. You can either default export a Class or an instance of a class and Browserless will handle it appropriately for you. This is useful if your enhancements require new constructor arguments or other features. See below for more details.
 
 Once you're satisfied with your work, you can run `npm start` and Browserless will compile your TypeScript, generate runtime validation, generate the embedded documentation site, and start the development server.
@@ -122,6 +124,23 @@ Browserless has 4 different types of primitive routes:
 
 Internally, we use this same class-based system, so feel free to see how those work in our open-source repositories. All routes are TypeScript-based and all our modules are documented, so you should be able to effectively write routes and modules with your code editor and not necessarily need these examples open. Below are a few examples:
 
+### Route authentication
+
+With a configured `TOKEN` and non-strict authentication:
+
+- `auth = false` makes a route public.
+- `auth = true` requires valid credentials before reading the HTTP body or validating request schemas.
+- A function-valued `auth` decides per request whether credentials are required. It runs after input validation, with validated query parameters and, for HTTP, the parsed and validated body, so a tokenless caller can receive a validation error before the policy runs. Resolving to `false` lets that request through without credentials. `true`, any other result, a thrown error or a rejected promise requires valid credentials (401). Callers with valid credentials always pass. Policy methods retain their route receiver (`this`).
+- Set `strictAuthPolicy = true` alongside a function-valued `auth` to make it an access policy instead: missing or invalid credentials receive 401 before body reads and schema validation, and the function must then resolve to exactly `true`. `false`, other results and errors deny access with 403 Forbidden, which does not count toward unauthorized-request metrics.
+
+Without a configured `TOKEN`, the default Token service leaves policies inert and permits requests without credentials. `STRICT_TOKEN_USE=true` continues to require credentials and bypass function policies on non-exempt routes; the static-file route retains its exemption. Global and route `before` hooks keep their existing ordering before authentication and input validation.
+
+### Where the token is read from
+
+Clients send the token as a `?token=` query parameter or in the `Authorization` header (`Bearer <token>`, or Basic). Before hooks run, browserless moves `?token=` into that header so it isn't logged. A header the client already sent takes precedence, and when a `?token=` it hides leads to a 401, that is logged at debug level.
+
+If a proxy in front of browserless uses the `Authorization` header for itself, set `TOKEN_HEADER` to a dedicated header, such as `X-Browserless-Token`. It must be `Authorization` or an `X-` header other than the `X-Forwarded-*` and `X-Real-IP` headers proxies set; browserless refuses to start otherwise, since standard headers are read, merged or logged along the way. `?token=` is then moved into that header as the raw token, the proxy's `Authorization` header passes through untouched, and the token is read only from that header: clients that send it in `Authorization` must send it in `TOKEN_HEADER` instead, and a `?token=` a hook adds to the URL is ignored. Hooks that read the token from `req.headers.authorization` should read `req.headers[config.getTokenHeader()]`; `getTokenFromRequest` follows the setting.
+
 ### Basic HTTP Route
 
 ```ts
@@ -147,8 +166,8 @@ export default class HelloWorldRoute extends HTTPRoute {
   // If the content-type does not match then a 404 will be sent back
   accepts = [contentTypes.any];
 
-  // A boolean to indicate if authorization (token auth) is required to access this route. Can also be a function
-  // that returns a boolean with the request object being the only argument.
+  // A boolean to indicate if authorization (token auth) is required to access this route. Can also be an async
+  // function that resolves to a boolean, with the request object being the only argument.
   auth = true;
 
   // If this route requires a browser. `null` indicates no browser needed.
@@ -301,7 +320,7 @@ Browserless comes out-of-the-box with many utilities and functions to help with 
 - `isConnected(res)` Checks if the underlying connection is still there. Useful for exiting early if a request disconnects.
 - `writeResponse(res, code, message, contentType)` Function that writes a basic response, excepting the Response object, the HTTP Code, the message and the content type.
 - `jsonResponse(res, code, object)` Function that writes JSON responses back with the appropriate headers.
-- `getTokenFromRequest(req)` Gets the token from the request, whether it be a token parameter Basic/Bearer Authorization header. Token query-parameter is checked first.
+- `getTokenFromRequest(req)` Gets the token from the request. By default that is a `token` query parameter still in `req.parsed` (for example one a `before` hook added), otherwise the `Authorization` header with a Basic or Bearer value. Browserless moves `?token=` into the header before hooks run, so a header the client already sent takes precedence over it. When `TOKEN_HEADER` names a header other than `Authorization`, only the raw value of that header is read.
 - `readBody(req)` Parses the request's body and returns the result as a string or object for JSON content-types.
 - `safeParse(JSON)` Attempts to parse the input from JSON to object, returning null if it fails.
 - `sleep(milliseconds)` Sleeps or waits for the number of milliseconds passed. Async.
@@ -415,6 +434,43 @@ export default class PDFToS3Route extends BrowserHTTPRoute {
 On shutdown (SIGTERM, SIGINT, SIGHUP, SIGUSR2, process.on('exit'), `uncaughtException`) browserless will call a `stop` method on all modules. This method is intentionally left blank for SDK extensions to implement. This allows for you to implement any teardown, cleanup, timer clearing, or event unbinding. You don't need to copy over any browserless-core specific teardown as these are handled elsewhere.
 
 With this approach you can effectively write, extend and author your own workflows within browserless!
+
+### Custom credentials
+
+Override the public `Token.isTokenValid(req)` method to accept additional credentials while keeping the default route-policy and strict-mode behavior. `isAuthorized(req, route)` uses it for every credential check, and routes with `strictAuthPolicy` also call it before reading the HTTP body or validating input, so keep it credential-only and safe to call twice. Existing `isAuthorized` overrides that accept extra keys keep working, but only `isTokenValid` covers that early check on `strictAuthPolicy` routes. The example below requires a configured `TOKEN` and optionally accepts `EXTRA_TOKEN` as a second key. Setting only `EXTRA_TOKEN` is rejected at startup rather than inheriting the default no-token authentication bypass:
+
+```ts
+// src/token.ts
+import {
+  Config,
+  Request,
+  Token,
+  getTokenFromRequest,
+} from '@browserless.io/browserless';
+
+export default class MultiToken extends Token {
+  constructor(config: Config) {
+    super(config);
+    if (config.getToken() === null) {
+      throw new Error('MultiToken requires TOKEN to be configured');
+    }
+  }
+
+  public async isTokenValid(req: Request): Promise<boolean> {
+    const extraToken = process.env.EXTRA_TOKEN;
+    return (
+      (!!extraToken && getTokenFromRequest(req) === extraToken) ||
+      super.isTokenValid(req)
+    );
+  }
+}
+```
+
+The server calls `Token.isAuthorized(req, route)` at most once per request: before reading input on routes without a function policy, and after query and body validation on routes whose function policy decides access (`Token.usesAuthPolicy(route)`), so wrappers calling `super.isAuthorized(req, route)` see the same input as the policy. Public routes skip it, and on `strictAuthPolicy` routes a failed early `isTokenValid` check returns 401 without calling it. A `false` result receives 401 and counts toward unauthorized metrics. It throws `Forbidden` (403) only when a `strictAuthPolicy` policy denies a caller with valid credentials.
+
+`Token.requiresAuth(route)` decides whether a route is public. It delegates strict enforcement to the protected `requiresStrictAuth` method, preserving SDK overrides and the static-file exemption. Public `auth=false` routes skip authorization unless `STRICT_TOKEN_USE` is on or `requiresStrictAuth` applies; under `STRICT_TOKEN_USE` every route goes through `isAuthorized`, which exempts static files.
+
+Replacement Token services that do not implement `Token`'s `usesAuthPolicy` and `isTokenValid` methods, for example ones that implement only `isAuthorized`, keep the previous admission flow: the server calls their `isAuthorized` before reading input on every route with a truthy `auth` (or, if they implement `requiresAuth`, every route it requires), or on every route under `STRICT_TOKEN_USE`, and they own any function-policy handling.
 
 ## Disabling Routes
 

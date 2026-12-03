@@ -38,7 +38,19 @@ interface HandlerOptions {
   protocolTimeout?: number;
 }
 
-export default (config: Config, logger: Logger, options: HandlerOptions = {}) =>
+interface HandlerHooks {
+  /**
+   * Runs once the host page exists, before the user's code is loaded.
+   */
+  beforeRun?: (page: Page) => Promise<void>;
+}
+
+export default (
+    config: Config,
+    logger: Logger,
+    options: HandlerOptions = {},
+    hooks: HandlerHooks = {},
+  ) =>
   async (
     req: Request,
     browser: BrowserInstance,
@@ -80,12 +92,16 @@ export default (config: Config, logger: Logger, options: HandlerOptions = {}) =>
     }
 
     const browserID = getFinalPathSegment(privateWSEndpoint)!;
+    const requestToken = getTokenFromRequest(req);
+    // queryParamsToObject() parses an empty value as a boolean flag, not a
+    // string, which fails the connect route's token schema - omit the
+    // param entirely rather than send an empty one.
     const browserWSEndpoint = makeExternalURL(
       config.getServerWebSocketAddress(),
       'function',
       'connect',
       browserID,
-      '?token=' + getTokenFromRequest(req),
+      requestToken ? `?token=${encodeURIComponent(requestToken)}` : '',
     );
     const functionCodeJS = `browserless-function-${browserID}.js`;
     const page = (await browser.newPage()) as UnwrapPromise<
@@ -160,6 +176,7 @@ export default (config: Config, logger: Logger, options: HandlerOptions = {}) =>
     // any throw from goto/evaluate must close it here or it leaks for the
     // life of the browser.
     try {
+      await hooks.beforeRun?.(page);
       await page.goto(functionIndexHTML);
 
       const { contentType, payload } = await page

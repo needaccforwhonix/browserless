@@ -2,6 +2,7 @@ import * as http from 'http';
 import * as stream from 'stream';
 import {
   APITags,
+  BrowserQL,
   Browserless,
   ChromiumCDP,
   ChromiumPlaywright,
@@ -102,6 +103,7 @@ export abstract class Route<Req extends Request = Request> {
     protected _monitoring: Browserless['monitoring'],
     protected _staticSDKDir: Browserless['staticSDKDir'],
     protected _limiter: Browserless['limiter'],
+    protected _bql?: BrowserQL,
   ) {}
 
   /**
@@ -111,10 +113,25 @@ export abstract class Route<Req extends Request = Request> {
   abstract name: string;
 
   /**
-   * A boolean, or a function that returns a boolean, on
-   * whether the route requires an API token to access.
+   * Whether the route requires an API token. With a configured token, true
+   * requires valid credentials before the body is read or schemas validated,
+   * and false makes the route public. A function decides per request, after
+   * input validation, so it sees validated query parameters and body: false
+   * lets that request through without credentials, while true, any other
+   * result or an error requires them (401). Valid credentials always pass.
+   * See `strictAuthPolicy` for a stricter contract. STRICT_TOKEN_USE overrides
+   * this on non-exempt routes. Without a token, policies stay inert.
    */
   auth: boolean | ((req: Req) => Promise<boolean>) = true;
+
+  /**
+   * Opt-in for a function-valued `auth`: callers always need valid credentials,
+   * checked with `Token.isTokenValid` before the body is read or schemas are
+   * validated (401), and the function must then resolve to exactly true.
+   * False, other results and errors return 403 without counting toward
+   * unauthorized metrics.
+   */
+  strictAuthPolicy?: boolean;
 
   /**
    * The schematic of the submitted BODY (typically)
@@ -153,6 +170,24 @@ export abstract class Route<Req extends Request = Request> {
   bypassLimits?: (req: Req) => boolean;
 
   /**
+   * Optional per-request predicate: whether this request attaches to an
+   * already-running browser instead of launching one. Used only to schedule
+   * work while the worker is withdrawn: fresh launches are refused at entry
+   * and dropped from the queue, while existing-browser requests keep the
+   * normal path. It grants nothing; the target is still resolved, and any
+   * launch still gated, when the request runs. It can run at entry, during
+   * limiter admission and in the withdrawal sweep, so keep it synchronous,
+   * side-effect free and non-throwing.
+   *
+   * When defined, its result (true or false) is what the default
+   * `BrowserManager.isExistingBrowserRequest` returns for this route; when
+   * undefined, as on the built-in routes, the request path is classified as
+   * before. Subclasses inherit it, so redeclare it when a subclass changes
+   * what its paths target.
+   */
+  targetsExistingBrowser?: (req: Req) => boolean;
+
+  /**
    * Description of the route and what it does. This description
    * is then used in the embedded documentation site.
    */
@@ -164,6 +199,9 @@ export abstract class Route<Req extends Request = Request> {
    * @returns BrowserManager
    */
   browserManager = () => this._browserManager;
+
+  /** Resolve the shared BrowserQL service only when a handler needs it. */
+  bql = () => (this._bql ??= new BrowserQL());
 
   /**
    * Helper function that loads the config module. Defined and injected by
@@ -484,10 +522,12 @@ export interface BrowserlessSession {
 export interface BrowserlessSessionJSON {
   browser: string;
   browserId: string;
+  cpu: number | null;
   id: string | null;
   initialConnectURL: string;
   killURL: string | null;
   launchOptions: CDPLaunchOptions | BrowserServerOptions;
+  memoryBytes: number | null;
   numbConnected: number;
   routePath: string | string[];
   startedOn: number;
@@ -717,6 +757,8 @@ export interface CDPJSONPayload {
 }
 
 export const BrowserlessChromeRoutes = {
+  ChromeBQLPostRoute: 'ChromeBQLPostRoute',
+  ChromeBQLWebsocketRoute: 'ChromeBQLWebsocketRoute',
   ChromeBrowserWebSocketRoute: 'ChromeBrowserWebSocketRoute',
   ChromeCDPWebSocketRoute: 'ChromeCDPWebSocketRoute',
   ChromeContentPostRoute: 'ChromeContentPostRoute',
@@ -736,6 +778,8 @@ export const BrowserlessChromeRoutes = {
 };
 
 export const BrowserlessEdgeRoutes = {
+  EdgeBQLPostRoute: 'EdgeBQLPostRoute',
+  EdgeBQLWebsocketRoute: 'EdgeBQLWebsocketRoute',
   EdgeBrowserWebSocketRoute: 'EdgeBrowserWebSocketRoute',
   EdgeCDPWebSocketRoute: 'EdgeCDPWebSocketRoute',
   EdgeContentPostRoute: 'EdgeContentPostRoute',
@@ -755,6 +799,8 @@ export const BrowserlessEdgeRoutes = {
 };
 
 export const BrowserlessChromiumRoutes = {
+  ChromiumBQLPostRoute: 'ChromiumBQLPostRoute',
+  ChromiumBQLWebsocketRoute: 'ChromiumBQLWebsocketRoute',
   ChromiumBrowserWebSocketRoute: 'ChromiumBrowserWebSocketRoute',
   ChromiumCDPWebSocketRoute: 'ChromiumCDPWebSocketRoute',
   ChromiumContentPostRoute: 'ChromiumContentPostRoute',
